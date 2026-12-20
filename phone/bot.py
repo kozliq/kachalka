@@ -10,7 +10,9 @@ MP3 прямо в чат. Telegram разрешает ботам отправл�
 Аватарка («К», как у программы) ставится один раз: .venv/bin/python bot.py avatar.
 Только стандартная библиотека Python (+ certifi, если есть).
 """
+import datetime
 import html
+import http.client
 import json
 import os
 import re
@@ -22,6 +24,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import deque
+from contextlib import closing
 from pathlib import Path
 
 try:
@@ -39,6 +42,7 @@ PUBLIC = "https://kachalka-api.flownote.cc"     # отсюда большие ф
 SITE = "https://kachalka.flownote.cc"
 
 TG_MAX = 50 * 1024 * 1024       # больше Telegram от ботов не принимает
+TG_CAPTION_MAX = 1024           # символов вместе с подписью бота
 FIT = 47 * 1024 * 1024          # под это сервер подбирает качество (размер заранее известен примерно)
 UPLOADS = threading.Semaphore(2)    # файлы держим в памяти, поэтому отправляем не больше двух сразу
 
@@ -74,6 +78,8 @@ VIDEO_SITES = re.compile(
 
 # челик бежит с папкой (видео) и котик в наушниках (MP3) — те же, что в программе
 ANIMATIONS = {False: HERE / "bot-video.mp4", True: HERE / "bot-audio.mp4"}
+WINTER = {False: HERE / "bot-video-winter.mp4", True: HERE / "bot-audio-winter.mp4"}
+WINTER_HELLO = HERE / "bot-hello-winter.mp4"
 AVATAR = HERE / "bot-avatar.jpg"      # делает make_app_icon.py
 
 HELLO = (
@@ -154,8 +160,8 @@ def multipart(fields, files):
     return chunks, f"multipart/form-data; boundary={boundary}"
 
 
-def tg(method, files=None, timeout=30, tries=3, **params):
-    """Вызов Telegram Bot API. Сам ждёт, если Telegram просит притормозить."""
+def tg(method, files=None, timeout=30, tries=3, once=False, **params):
+    """Учитываем retry_after. При once не дублируем файл, если пропал ответ."""
     params = {k: v for k, v in params.items() if v is not None}
     if files:
         body, ctype = multipart(params, files)
@@ -172,10 +178,12 @@ def tg(method, files=None, timeout=30, tries=3, **params):
                 r = json.loads(e.read() or b"{}")
             except ValueError:
                 r = {}
+            finally:
+                e.close()
             r.setdefault("error_code", e.code)
             r.setdefault("description", str(e))
-        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as e:
-            if attempt == tries - 1:
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            if attempt == tries - 1 or once:
                 raise TgError(str(e))
             time.sleep(2 + attempt * 3)
             continue
@@ -208,8 +216,10 @@ def local(path, data=None, timeout=20):
             msg = json.loads(e.read()).get("error")
         except ValueError:
             msg = None
+        finally:
+            e.close()
         raise RuntimeError(msg or "Сервер Качалки ответил ошибкой. Попробуй ещё раз.")
-    except (urllib.error.URLError, TimeoutError, ConnectionError):
+    except (OSError, http.client.HTTPException):
         raise RuntimeError("Сервер Качалки сейчас перезапускается. Пришли ссылку ещё раз через минуту.")
 
 
@@ -227,9 +237,17 @@ def progress_text(job):
     return f"{text}\n\n<i>{html.escape(job['note'])}</i>" if job.get("note") else text
 
 
+def plain_title(title):
+    """Из метаданных в обычный текст, пригодный и для JSON, и для multipart."""
+    if not isinstance(title, str):
+        return ""
+    return " ".join(re.sub(r"[\x00-\x1f\ud800-\udfff]", " ", title).split())
+
+
 def clean_title(title):
     """Название без хэштегов TikTok: «Котик спит #fyp #cat» → «Котик спит»."""
-    return re.sub(r"\s*#\S+", "", title or "").strip() or (title or "").strip()
+    title = plain_title(title)
+    return re.sub(r"\s*#\S+", "", title).strip() or title
 
 
 def links_in(msg):
@@ -245,17 +263,26 @@ def reply_to(message_id):
     return {"message_id": message_id, "allow_sending_without_reply": True}
 
 
-def send_animation(chat, audio, caption, **params):
+def winter(today=None):
+    """С начала декабря до старого Нового года включительно."""
+    today = today or datetime.date.today()
+    return today.month == 12 or (today.month == 1 and today.day <= 14)
+
+
+def send_animation(chat, audio, caption, greeting=False, **params):
     """Живая картинка с подписью. Файл грузится один раз, дальше — по file_id."""
     params.update(chat_id=chat, caption=caption, parse_mode="HTML", width=960, height=480)
-    if anim_ids.get(audio):
+    seasonal = WINTER if winter() else ANIMATIONS
+    path = seasonal[audio] if seasonal[audio].is_file() else ANIMATIONS[audio]
+    if greeting and winter():
+        path = WINTER_HELLO if WINTER_HELLO.is_file() else ANIMATIONS[audio]
+    if anim_ids.get(path):
         try:
-            return tg("sendAnimation", animation=anim_ids[audio], **params)
+            return tg("sendAnimation", animation=anim_ids[path], **params)
         except TgError:
-            anim_ids.pop(audio, None)
-    path = ANIMATIONS[audio]
+            anim_ids.pop(path, None)
     msg = tg("sendAnimation", files={"animation": (path.name, path.read_bytes(), "video/mp4")}, **params)
-    anim_ids[audio] = (msg.get("animation") or msg.get("document") or {}).get("file_id")
+    anim_ids[path] = (msg.get("animation") or msg.get("document") or {}).get("file_id")
     return msg
 
 
@@ -455,6 +482,18 @@ def download(chat, private, reply_id, url, audio, user):
             quiet("sendMessage", chat_id=chat, text=f"Не вышло. {e}", reply_parameters=reply_to(reply_id))
 
 
+def video_caption(title, sign):
+    """Для поиска по пересланному видео сохраняем и хэштеги, и номера выпусков."""
+    title = plain_title(title)
+    if not title:
+        return sign
+    suffix = f"\n\n{sign}" if sign else ""
+    limit = TG_CAPTION_MAX - len(suffix)
+    if len(title) > limit:
+        title = title[:limit - 1].rstrip() + "…"
+    return title + suffix
+
+
 def send_file(chat, status, reply_id, url, job):
     audio, size = job.get("audio"), job.get("size") or 0
     if size > TG_MAX:
@@ -464,22 +503,33 @@ def send_file(chat, status, reply_id, url, job):
     with UPLOADS:
         req = urllib.request.Request(f"{LOCAL}/api/jobs/{job['id']}/file")
         try:
-            data = urllib.request.urlopen(req, timeout=120).read()
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            with closing(urllib.request.urlopen(req, timeout=120)) as response:
+                data = response.read(TG_MAX + 1)
+                # При чтении с лимитом urllib может вернуть оборванный ответ без ошибки.
+                length = response.headers.get("Content-Length")
+                if (len(data) <= TG_MAX and isinstance(length, str) and length.isdecimal()
+                        and len(data) < int(length)):
+                    raise ConnectionError("Неполный файл")
+        except (OSError, http.client.HTTPException):
+            raise RuntimeError("Файл потерялся на сервере. Пришли ссылку ещё раз.")
+        if len(data) > TG_MAX:
+            return give_link(chat, status, reply_id, {**job, "size": len(data)})
+        if not data:
             raise RuntimeError("Файл потерялся на сервере. Пришли ссылку ещё раз.")
         name = job.get("name") or ("Качалка.mp3" if audio else "Качалка.mp4")
         sign = f"@{bot_name}" if bot_name else None     # перешлют другу — он увидит, откуда видео
         try:
             if audio:       # название, автора и обложку Telegram берёт из самого MP3
-                tg("sendAudio", files={"audio": (name, data, "audio/mpeg")}, timeout=300,
+                tg("sendAudio", files={"audio": (name, data, "audio/mpeg")}, timeout=300, once=True,
                    chat_id=chat, caption=sign, duration=job.get("duration"),
                    reply_parameters=reply_to(reply_id))
             else:
                 job_urls[job["id"]] = url
                 while len(job_urls) > 5000:
                     job_urls.pop(next(iter(job_urls)))
-                tg("sendVideo", files={"video": (name, data, "video/mp4")}, timeout=300,
-                   chat_id=chat, caption=sign, supports_streaming=True, width=job.get("width"),
+                caption = video_caption(job.get("title"), sign)
+                tg("sendVideo", files={"video": (name, data, "video/mp4")}, timeout=300, once=True,
+                   chat_id=chat, caption=caption, supports_streaming=True, width=job.get("width"),
                    height=job.get("height"), duration=job.get("duration"),
                    reply_parameters=reply_to(reply_id),
                    reply_markup={"inline_keyboard": [[
@@ -494,14 +544,14 @@ def send_file(chat, status, reply_id, url, job):
 
 
 def give_link(chat, status, reply_id, job):
-    what = "Звук весит" if job.get("audio") else "Видео весит"
     size = mb(job.get("size") or 0)
-    text = (f"{what} {size} МБ, а Telegram даёт ботам отправлять только до 50. "
-            "Забери по ссылке — она работает два часа.")
-    status.drop()
+    too_big = (job.get("size") or 0) > TG_MAX
+    reason = "Файл больше 50 МБ." if too_big else "Telegram не принял файл из-за размера."
+    text = f"{reason} Забери по ссылке — она работает два часа."
     tg("sendMessage", chat_id=chat, text=text, reply_parameters=reply_to(reply_id),
        reply_markup={"inline_keyboard": [[
            {"text": f"Скачать — {size} МБ", "url": f"{PUBLIC}/api/jobs/{job['id']}/file"}]]})
+    status.drop()
 
 
 def donate(chat):
@@ -568,7 +618,7 @@ def on_message(msg):
     if cmd in ("/start", "/help"):
         if (private or to == bot_name.lower()) and fresh(user, "start", 30):
             try:
-                send_animation(chat, False, HELLO)
+                send_animation(chat, False, HELLO, greeting=True)
             except (TgError, OSError):
                 tg("sendMessage", chat_id=chat, text=HELLO, parse_mode="HTML",
                    link_preview_options={"is_disabled": True})
@@ -708,7 +758,7 @@ def tg_updates(offset):
         r = json.loads(urllib.request.urlopen(req, timeout=70, context=TLS).read())
     except urllib.error.HTTPError as e:
         raise TgError(f"HTTP {e.code}", e.code)
-    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         raise TgError(str(e))
     if not r.get("ok"):
         raise TgError(r.get("description", ""), r.get("error_code", 0))

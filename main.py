@@ -4,7 +4,7 @@
 В режиме «MP3» качается только звук и перегоняется в mp3 с обложкой.
 
 Пасхалка: при самом первом скачивании Качалка крутит «русскую рулетку» —
-с шансом 1 из 10 вместо видео скачивается Never Gonna Give You Up.
+вместо видео может скачаться Never Gonna Give You Up.
 Следующее скачивание всегда честное.
 """
 import json
@@ -61,7 +61,8 @@ QUALITIES = ["1080p", "720p", "480p", AUDIO]
 
 def load_config():
     try:
-        return json.loads(CONFIG.read_text("utf-8"))
+        cfg = json.loads(CONFIG.read_text("utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
         return {}
 
@@ -76,7 +77,7 @@ def save_config(**values):
 
 
 _cfg = load_config()
-OUT_DIR = Path(_cfg["out_dir"]) if _cfg.get("out_dir") else desktop_dir() / "Качалка"
+OUT_DIR = Path(_cfg["out_dir"]) if isinstance(_cfg.get("out_dir"), str) and _cfg["out_dir"] else desktop_dir() / "Качалка"
 QUALITY = _cfg.get("quality") if _cfg.get("quality") in QUALITIES else QUALITIES[0]
 
 # в собранной программе без консоли stdout/stderr пустые — yt-dlp на это падает
@@ -176,6 +177,10 @@ def friendly_error(raw):
         return "Это видео 18+: YouTube отдаёт его только после входа в аккаунт — Качалке его не скачать."
     if "sign in to confirm" in m or "not a bot" in m:
         return "YouTube просит подтвердить, что ты не робот. Смени сервер VPN или попробуй позже."
+    if "http error 404" in m or "http error 410" in m:
+        return "Видео не найдено. Проверь ссылку — возможно, ролик удалили."
+    if "http error 403" in m:
+        return "Сайт закрыл доступ. Проверь, открывается ли ролик без входа в аккаунт."
     if "unsupported url" in m:
         return "Эта ссылка не поддерживается. Проверь, что это ссылка на само видео."
     if "private" in m or "log in" in m or "login" in m or "sign in" in m:
@@ -215,9 +220,10 @@ def first_video(info):
 class Downloader(threading.Thread):
     """Качает в фоне и шлёт события в очередь, окно их читает."""
 
-    def __init__(self, url, events, quality="1080p", rick=False):
+    def __init__(self, url, events, quality="1080p", rick=False, out_dir=None):
         super().__init__(daemon=True)
         self.url = url
+        self.out_dir = out_dir or OUT_DIR
         self.rick = rick        # выпал рикролл: вместо этого видео качаем Рика
         self.events = events
         self.audio = quality == AUDIO
@@ -263,14 +269,13 @@ class Downloader(threading.Thread):
         self.current = None
 
     def run(self):
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
         opts = {
             # эквивалент: -S "vcodec:h264,res:720,acodec:m4a" --merge-output-format mp4
             # res — по меньшей стороне, так что вертикальные видео тоже считаются верно
             "format": "bv*+ba/b",
             "format_sort": ["vcodec:h264", f"res:{self.height}", "acodec:m4a"],
             "merge_output_format": "mp4",
-            "outtmpl": str(OUT_DIR / "%(title).80s.%(ext)s"),
+            "outtmpl": str(self.out_dir / "%(title).80s.%(ext)s"),
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
@@ -295,6 +300,7 @@ class Downloader(threading.Thread):
         if ffmpeg:
             opts["ffmpeg_location"] = ffmpeg
         try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
             with yt_dlp.YoutubeDL(opts) as ydl:
                 self.send("stage", text="Ищу видео по ссылке…")
                 info = own = first_video(ydl.extract_info(self.url, download=False))
@@ -326,6 +332,8 @@ class Downloader(threading.Thread):
                 else:
                     self.send("stage", text="Привожу файл в порядок…")
                     tidy_mp4(path, ffmpeg)
+                if not path or not Path(path).is_file():
+                    raise RuntimeError("Не нашёл готовый файл. Проверь папку загрузок.")
                 self.send("done", path=path, rick=self.rick)
         except yt_dlp.utils.DownloadError as e:
             self.send("error", text=friendly_error(str(e)))
@@ -637,11 +645,208 @@ class App(ctk.CTk):
         self.after(16, self.tick)
 
 
-if __name__ == "__main__":
+class Desktop:
+    """Состояние одного окна. Загрузчик и настройки общие с классическим окном."""
+
+    def __init__(self, initial_url=""):
+        from library import Library
+        self.library = Library(OUT_DIR, find_ffmpeg())
+        self.initial_url = initial_url
+        self.events = queue.Queue()
+        self.lock = threading.Lock()
+        self.last_path = None
+        self.last_error = ""
+        self.busy = False
+        self.window = None
+
+    def files(self):
+        path = self.library.folder
+        label = f"~/{path.relative_to(Path.home())}" if path.is_relative_to(Path.home()) else str(path)
+        if IS_MAC:
+            label = label.replace("~/Desktop/", "~/Рабочий стол/", 1)
+        try:
+            self.library.folder.mkdir(parents=True, exist_ok=True)
+            return {"items": self.library.scan(self.last_path), "folder": label}
+        except OSError:
+            return {"items": [], "folder": label,
+                    "warning": "Не могу прочитать папку. Выбери другую."}
+
+    def choose(self):
+        import webview
+        if self.busy:
+            return {"error": "Дождись конца загрузки и смени папку."}
+        picked = self.window.create_file_dialog(webview.FileDialog.FOLDER,
+                                                directory=str(self.library.folder))
+        if picked:
+            self.library.folder = Path(picked[0])
+            self.last_path = None
+            save_config(out_dir=str(self.library.folder))
+        return {**self.files(), "changed": bool(picked)}
+
+    def reveal(self, key):
+        folder = self.library.folder
+        path = self.library.resolve(key) if key else None
+        if IS_WIN:
+            if path:
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            else:
+                os.startfile(folder)
+        elif IS_MAC:
+            subprocess.Popen(["open", "-R", str(path)] if path else ["open", str(folder)])
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return {}
+
+    def start(self, data):
+        if self.busy:
+            return {"error": "Ссылка уже скачивается."}
+        url, quality = data["url"].strip(), data["quality"]
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or quality not in QUALITIES:
+            return {"error": "Нужна ссылка на видео, которая начинается с https://"}
+        self.library.folder.mkdir(parents=True, exist_ok=True)
+        rick = not load_config().get("rickroll")
+        save_config(quality=quality, rickroll=True)
+        worker = Downloader(url, self.events, quality, rick, out_dir=self.library.folder)
+        worker.start()
+        self.busy = True
+        return {}
+
+    def progress(self):
+        updates = []
+        while not self.events.empty():
+            kind, info = self.events.get_nowait()
+            if kind == "done":
+                self.busy = False
+                path = Path(info["path"])
+                self.last_path = path
+                info = {**self.files(), "name": path.name, "rick": info.get("rick", False)}
+                if info["rick"]:
+                    count_rickroll()
+            elif kind == "error":
+                self.busy = False
+                self.last_error = info["text"]
+            if kind == "progress" and updates and updates[-1][0] == "progress":
+                updates.pop()
+            updates.append((kind, info))
+        return {"updates": updates}
+
+    def command(self, data):
+        action = data.get("action")
+        with self.lock:
+            if action == "init":
+                url, self.initial_url = self.initial_url, ""
+                cfg = load_config()
+                quality = cfg.get("quality")
+                return {**self.files(), "quality": quality if quality in QUALITIES else QUALITY,
+                        "motion": cfg.get("motion", True), "busy": self.busy,
+                        "link": url or clipboard_url(), "autoStart": bool(url)}
+            if action == "files":
+                return self.files()
+            if action == "choose":
+                return self.choose()
+            if action == "reveal":
+                return self.reveal(data.get("id"))
+            if action == "start":
+                return self.start(data)
+            if action == "progress":
+                return self.progress()
+            if action == "clipboard":
+                return {"link": clipboard_url()}
+            if action == "settings":
+                values = {k: data[k] for k, options in (("quality", QUALITIES), ("motion", (True, False)))
+                          if data.get(k) in options}
+                save_config(**values)
+                return {}
+            if action == "mail":
+                App.write_mail(self)
+                return {}
+            if action == "telegram":
+                webbrowser.open(FEEDBACK_BOT)
+                return {}
+        raise ValueError
+
+
+def clipboard_url():
+    """В окно попадает только HTTP(S)-ссылка. Остальное содержимое буфера не передаём."""
+    import re
+    try:
+        if IS_MAC:
+            from AppKit import NSPasteboard, NSPasteboardTypeString
+            text = NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString)
+        elif IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            user, kernel = ctypes.windll.user32, ctypes.windll.kernel32
+            user.GetClipboardData.restype = wintypes.HANDLE
+            kernel.GlobalLock.argtypes = [wintypes.HANDLE]
+            kernel.GlobalLock.restype = ctypes.c_void_p
+            kernel.GlobalUnlock.argtypes = [wintypes.HANDLE]
+            if not user.OpenClipboard(None):
+                return ""
+            try:
+                handle = user.GetClipboardData(13)  # CF_UNICODETEXT
+                pointer = kernel.GlobalLock(handle) if handle else None
+                if not pointer:
+                    return ""
+                try:
+                    text = ctypes.wstring_at(pointer)
+                finally:
+                    kernel.GlobalUnlock(handle)
+            finally:
+                user.CloseClipboard()
+        else:
+            return ""
+        match = re.search(r"https?://[^\s<>]+", str(text or ""))
+        return match[0] if match else ""
+    except Exception:
+        return ""
+
+
+def run_desktop(initial_url=""):
+    import webview
+    from library import LocalServer
+    if IS_WIN:
+        # MSHTML не умеет воспроизводить современную страницу приложения.
+        # На компьютере без WebView2 оставляем прежнее рабочее окно.
+        try:
+            from webview.platforms import winforms
+            if winforms.renderer != "edgechromium":
+                raise ImportError("Нужен WebView2")
+        except Exception as exc:
+            raise ImportError("WebView2 недоступен") from exc
+    api = Desktop(initial_url)
+    webview.settings["ALLOW_FILE_URLS"] = False
+    color = "#191422"
+    with LocalServer(api, APP_DIR) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api.window = webview.create_window("Качалка", server.url, width=528, height=588,
+                                               min_size=(360, 500), background_color=color)
+            webview.start()
+        except webview.WebViewException as exc:
+            raise ImportError("Не удалось открыть интерфейс") from exc
+        finally:
+            server.shutdown()
+
+
+def run_classic(initial_url=""):
     app = App()
-    # можно передать ссылку при запуске: python main.py <ссылка>
-    if len(sys.argv) > 1:
+    if initial_url:
         app.entry.delete(0, "end")
-        app.entry.insert(0, sys.argv[1])
+        app.entry.insert(0, initial_url)
         app.after(400, app.start)
     app.mainloop()
+
+
+if __name__ == "__main__":
+    link = next((arg for arg in sys.argv[1:] if arg.startswith(("http://", "https://"))), "")
+    if "--classic" in sys.argv or not (IS_MAC or IS_WIN):
+        run_classic(link)
+    else:
+        try:
+            run_desktop(link)
+        except (ImportError, OSError) as exc:
+            print("Новое окно недоступно:", exc, file=sys.stderr)
+            run_classic(link)

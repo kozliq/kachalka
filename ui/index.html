@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Качалка</title>
+  <link rel="stylesheet" href="skin.css">
+  <script defer src="common.js"></script>
+  <script defer src="desktop.js"></script>
+</head>
+<body class="desktop">
+<header class="top">
+  <h1 class="brand">Качалка</h1>
+  <h1 class="library-title" hidden>Загрузки</h1>
+  <button id="library" aria-controls="shelf" aria-expanded="false" title="Поиск по скачанным файлам">
+    <i data-icon="grid"></i>Загрузки
+  </button>
+</header>
+<main>
+  <section id="form" aria-label="Скачать по ссылке">
+    <div class="field">
+      <input id="url" type="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+             aria-label="Ссылка на видео" placeholder="Ссылка на видео">
+      <button id="paste" title="Вставить ссылку из буфера"><i data-icon="paste"></i>Вставить</button>
+      <button id="clear" hidden aria-label="Очистить ссылку"><i data-icon="close"></i></button>
+    </div>
+    <div class="options">
+      <div class="modes" role="group" aria-label="Качество">
+        <button data-q="1080p" aria-pressed="true">1080p</button>
+        <button data-q="720p" aria-pressed="false">720p</button>
+        <button data-q="480p" aria-pressed="false">480p</button>
+        <button data-q="MP3" aria-pressed="false" title="Только звук · 320 кбит/с с обложкой">MP3</button>
+      </div>
+      <button id="go" class="action"><i data-icon="download"></i><span>Скачать</span></button>
+    </div>
+  </section>
+  <div class="stage">
+    <figure class="scene">
+      <img id="anim" width="480" height="240" alt="" hidden>
+      <span id="hint"></span>
+      <button id="motion" aria-label="Остановить анимацию"><i data-icon="pause"></i></button>
+    </figure>
+    <section id="shelf" aria-label="Загрузки" hidden></section>
+    <section id="viewer" aria-label="Просмотр" hidden></section>
+    <div class="meter"><div id="bar"></div></div>
+  </div>
+  <div class="info" role="status" hidden>
+    <p id="status"></p><button id="show" hidden><i data-icon="play"></i>Показать</button>
+  </div>
+  <div class="destination">
+    <button id="folder" title="Открыть папку"><i data-icon="folder"></i><span></span></button>
+    <button id="choose">Сменить</button>
+    <details id="help">
+      <summary title="Связаться с нами" aria-label="Связаться с нами"><i data-icon="more"></i></summary>
+      <div>
+        <button id="mail">hello@flownote.cc</button>
+        <button id="telegram">Написать в Telegram</button>
+      </div>
+    </details>
+  </div>
+</main>
+</body>
+</html>

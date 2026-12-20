@@ -6,8 +6,10 @@ import hashlib
 import io
 import os
 import platform
+import plistlib
 import re
 import ssl
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -20,6 +22,11 @@ os.chdir(HERE)
 
 # deno решает задачки YouTube на JavaScript — без него YouTube видео не отдаёт
 DENO_VERSION = "2.9.8"
+VERSION = "1.4.0"
+if os.getenv("GITHUB_REF_TYPE") == "tag":
+    tag = os.getenv("GITHUB_REF_NAME", "").removeprefix("v")
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag):
+        VERSION = tag
 
 
 def fetch_deno():
@@ -53,6 +60,7 @@ args = [
     f"--add-data=cat.gif{os.pathsep}.",
     f"--add-data=vibe.gif{os.pathsep}.",
     f"--add-data=rick.gif{os.pathsep}.",
+    f"--add-data=ui{os.pathsep}ui",
     "--collect-data=customtkinter",
     "--collect-submodules=yt_dlp",
     "--collect-all=imageio_ffmpeg",
@@ -61,7 +69,28 @@ args = [
     f"--add-binary={fetch_deno()}{os.pathsep}.",
 ]
 if sys.platform == "win32":
-    args += ["--onefile", "--icon=icon.ico"]
+    version_file = HERE / "build" / "version.txt"
+    numbers = tuple(map(int, VERSION.split("."))) + (0,)
+    version_file.write_text(f"""VSVersionInfo(
+    ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, OS=0x40004, fileType=1),
+    kids=[StringFileInfo([StringTable('040904b0', [
+        StringStruct('FileDescription', 'Качалка'),
+        StringStruct('ProductName', 'Качалка'),
+        StringStruct('FileVersion', '{VERSION}'),
+        StringStruct('ProductVersion', '{VERSION}'),
+        StringStruct('OriginalFilename', 'Kachalka.exe')])]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])])])""", encoding="utf-8")
+    args += ["--onefile", "--icon=icon.ico", f"--version-file={version_file}"]
 else:
     args += ["--icon=icon.icns", "--osx-bundle-identifier=com.kozliq.kachalka"]
 PyInstaller.__main__.run(args)
+
+if sys.platform == "darwin":
+    app = HERE / "dist" / "Kachalka.app"
+    plist = app / "Contents" / "Info.plist"
+    info = plistlib.loads(plist.read_bytes())
+    info.update(CFBundleShortVersionString=VERSION, CFBundleVersion=VERSION)
+    plist.write_bytes(plistlib.dumps(info))
+    # После заполнения Info.plist обновляем локальную подпись пакета.
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)

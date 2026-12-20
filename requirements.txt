@@ -2,3 +2,4 @@ yt-dlp[default,curl-cffi]
 customtkinter
 Pillow
 imageio-ffmpeg
+pywebview>=6.2.1,<7; sys_platform == "darwin" or sys_platform == "win32"
